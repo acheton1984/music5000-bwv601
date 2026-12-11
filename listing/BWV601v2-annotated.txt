@@ -1,0 +1,1027 @@
+\ ======================================================================
+\  BWV 601 for the Hybrid Music 5000, v2  -  annotated listing
+\ ======================================================================
+\  BWV 601 for Music 5000: https://github.com/acheton1984/music5000-bwv601
+\  Copyright (c) 2026 acheton1984. MIT licence: see LICENSE in the repository.
+\  Code written by Claude (AI) from the author's ideas, ears and direction.
+\
+\
+\  HOW TO READ THIS FILE
+\  Lines that start with a line number are the BASIC program exactly as
+\  v2/gen_v2.py writes it (v2/BWV601v2.bas.txt). Everything else - the
+\  unnumbered lines starting with "\" and the "\" remarks after an
+\  instruction - is commentary added for this listing. It is NOT in the
+\  program on the disc: the generator keeps comments out of the assembler
+\  lines because the BASIC assembler ends a comment at a colon, and it
+\  saves memory. Delete the commentary and you have the generated listing
+\  back, line for line. If you edit the player in gen_v2.py, this file
+\  will need updating by hand.
+\
+\  WHO WROTE IT: Claude (AI), working from the author's ideas, ears and
+\  direction. Nothing here is hand-assembled by the author. The comments
+\  were written by reading the code, and checked against the generator,
+\  the data layout and the tests in beebium; they are an explanation, not
+\  a specification. If a comment and the code disagree, the code wins.
+\
+\  THE PROGRAM IN FIVE LINES
+\  1. BASIC shows Bach (the BACH screen file), loads the data file and
+\     DIMs workspace.
+\  2. PROCasm assembles about 1.3K of 6502 with BASIC's inline assembler.
+\  3. BASIC draws the console screen, then CALLs the player (.start%).
+\  4. The player runs a 200-per-second loop off User VIA timer 1: read keys,
+\     start and stop notes, step 16 envelopes, write the Music 5000, draw
+\     the level meter. In the gaps it rebuilds organ wavetables.
+\  5. ESCAPE returns to BASIC, which tidies up and ends.
+\
+\  MUSIC 5000 REGISTERS USED  (the board answers when its page register
+\  &FCFF holds &3x; the 256 bytes of the selected page appear at &FD00)
+\    page &3E (the one left selected while playing) = channel registers:
+\      &FD00+ch  frequency low byte   (bit 0 must be 0)
+\      &FD10+ch  frequency middle byte
+\      &FD20+ch  frequency high byte  (24-bit phase step per 1/46875 s)
+\      &FD50+ch  wave number (top nibble): 0,1 = manual slots, 2,3 = pedal
+\      &FD60+ch  amplitude (log; bit 7 must be 0)
+\      &FD70+ch  stereo position (12 / 14 = left-ish / right-ish, 13 = centre)
+\    pages &30 and &32 = wave RAM: manual slots 0 and 1, pedal slots 2 and 3,
+\      two 128-byte tables per page (at &FD00 and &FD80)
+\  The page register is never READ: a read of &FCFF loads it from the
+\  floating bus and deselects the board. A private copy lives in &EE.
+\  Channels 0-3 soprano, 4-7 alto, 8-11 tenor, 12-15 pedal.
+\
+\  MEMORY AND ZERO PAGE
+\  BASIC at &1900 (a 32K Model B with DFS); the screen is MODE 7 at &7C00.
+\  Zero page &70-&8C is used by name (set at line 170/180):
+\    ptr &70/71  next note record      wait &72   ticks until next note
+\    ended &73   &FF at end of score   key &74    key of note being started
+\    best &75, bestch &76  quietest-tail search      tmp &77, tmp2 &79, savex &78  scratch
+\    base &7A, lim &7B  first channel of a part, and base+4
+\    started &7C 0 until SPACE         sp &7D/7E  screen pointer (drawknobs)
+\    tptr &7F/80  general pointer      jobd &81   rebuild job (&FF idle, 0 manual, 1 pedal)
+\    jphase &82  step of the job       jk &83     which source table is being added
+\    manmask &84 manual stops (bit 0-6 = stops 1-7, bit 7 = tremulant)
+\    pedmask &85 pedal stops (bit 0-2 = Q W E, bit 3 = coupler R)
+\    dirty &86   bit 0: rebuild manual wavetable, bit 1: rebuild pedal
+\    tremph &87  tremulant phase 0-44  slotman &88 / slotped &89  live wave slot
+\    sgn &8A, nsrc &8B, newslot &8C   used by the rebuild job
+\
+\  PER-CHANNEL ARRAYS (16 bytes each, DIMmed at lines 120-130)
+\    st%    0 free, 1 sounding, 2 decaying (a "tail")
+\    ahi% alo%  amplitude as 8.8 fixed point; ahi is what is written to &FD60
+\    k%     step counter inside the attack or decay (starts at &FF = -1)
+\    rlo% rhi%  ticks of note length remaining
+\    full%  the level the note rises to (120 manual, 122 pedal)
+\    stp%   attack step per tick (6 manual, 3 pedal)
+
+   10 REM BWV 601 for the Hybrid Music 5000, v2
+   20 REM "Herr Christ, der einig Gotts Sohn"
+   30 REM J.S. Bach, Orgelbuechlein. Score from
+   40 REM the Mutopia Project (public domain).
+   50 REM Keys 1-8 and Q W E R draw the stops,
+   60 REM f0 f1 f2 f9 are pistons, SPACE plays.
+
+\ ---- BASIC front end: runs once, before any sound ----
+   70 MODE 7                           \ teletext mode
+   80 VDU 23,1,0;0;0;0;                \ cursor off
+   90 OSCLI("LOAD BACH")               \ Bach's screen goes straight into screen memory at &7C00
+  100 T%=TIME                          \ T% = time now (centiseconds), for the 4 second hold at line 230
+  110 DIM code% 2000,data% 6653        \ code% = room for the 6502; data% = room for all of B601DAT
+
+\ Per-channel state arrays (see the header), then the rebuild job's work areas:
+\ addresses of up to 10 source tables, two 128-entry 16-bit accumulators,
+\ 128 output bytes, and the addresses (tl%/th%) of the 17 stop tables.
+  120 DIM st% 15,ahi% 15,alo% 15,k% 15,rlo% 15,rhi% 15,full% 15,stp% 15
+  130 DIM srclo% 9,srchi% 9,acclo% 127,acchi% 127,outb% 127,tl% 16,th% 16
+  140 OSCLI("LOAD B601DAT "+STR$~data%) \ load the data file wherever DIM put data%
+
+\ Names for the pieces inside B601DAT: frequency tables, log table, meter
+\ tables, tremulant table, key bit masks, piston masks, drawknob screen
+\ addresses, status lines, the 17 stop tables, and the score.
+  150 flo%=data%+0:fmid%=data%+256:fhi%=data%+512:logtab%=data%+768:lev%=data%+1280:vtop%=data%+1408:vmid%=data%+1418:vbot%=data%+1428:trem%=data%+1438
+  160 bits%=data%+1483:pkeys%=data%+1491:pman%=data%+1495:pped%=data%+1499:sal%=data%+1503:sah%=data%+1515:strs%=data%+1527:stops%=data%+1641:score%=data%+3817
+
+\ Names for the zero-page locations (see the header).
+  170 ptr%=&70:wait%=&72:ended%=&73:key%=&74:best%=&75:bestch%=&76:tmp%=&77:savex%=&78:tmp2%=&79:base%=&7A:lim%=&7B:started%=&7C:sp%=&7D
+  180 tptr%=&7F:jobd%=&81:jphase%=&82:jk%=&83:manmask%=&84:pedmask%=&85:dirty%=&86:tremph%=&87:slotman%=&88:slotped%=&89:sgn%=&8A:nsrc%=&8B:newslot%=&8C
+
+\ prow0%..prow2% = the three rows of the level meter (screen rows 16-18, column 9).
+\ srow% = status line (row 21).  defp% = start-up piston (2 = Full).
+\ fullm% / fullp% = the level manual / pedal notes rise to, in log units.
+  190 prow0%=&7E89:prow1%=prow0%+40:prow2%=prow1%+40
+  200 srow%=&7F48:defp%=2:fullm%=120:fullp%=122
+  210 FOR I%=0 TO 16:A%=stops%+I%*128:tl%?I%=A% MOD 256:th%?I%=A% DIV 256:NEXT \ tl%/th% = low/high byte of each of the 17 stop-table addresses
+  220 PROCasm                          \ assemble the player (below)
+  230 REPEAT UNTIL TIME>T%+400         \ hold Bach on screen for at least 4 s (400 cs)
+
+\ Draw the console. Teletext codes: 133 magenta text, 135 white text, 141 double
+\ height, 149 graphics magenta, 157 new background, 156 black background.
+\ Each drawknob is a 2-cell control (135,156 = off) followed by its name; the
+\ player rewrites the pair as 133,157 (magenta block) when the stop is drawn.
+  240 CLS
+  250 PRINT TAB(0,1);CHR$133;CHR$157;CHR$141;CHR$135;"BWV 601 for Music 5000"
+  260 PRINT TAB(0,2);CHR$133;CHR$157;CHR$141;CHR$135;"BWV 601 for Music 5000"
+  270 PRINT TAB(0,3);CHR$135;"Herr Christ, der einig Gotts Sohn"
+  280 PRINT TAB(0,5);CHR$133;"Manual"
+  290 PRINT TAB(0,10);CHR$133;"Pedal"
+  300 PRINT TAB(1,6);CHR$135;CHR$156;CHR$135;"1 Principal  8'";CHR$156
+  310 PRINT TAB(1,7);CHR$135;CHR$156;CHR$135;"2 Gedackt    8'";CHR$156
+  320 PRINT TAB(1,8);CHR$135;CHR$156;CHR$135;"3 Octave     4'";CHR$156
+  330 PRINT TAB(1,9);CHR$135;CHR$156;CHR$135;"4 Rohrflote  4'";CHR$156
+  340 PRINT TAB(21,6);CHR$135;CHR$156;CHR$135;"5 Octave     2'";CHR$156
+  350 PRINT TAB(21,7);CHR$135;CHR$156;CHR$135;"6 Nazard 2 2/3'";CHR$156
+  360 PRINT TAB(21,8);CHR$135;CHR$156;CHR$135;"7 Mixture   III";CHR$156
+  370 PRINT TAB(21,9);CHR$135;CHR$156;CHR$135;"8 Tremulant    ";CHR$156
+  380 PRINT TAB(1,11);CHR$135;CHR$156;CHR$135;"Q Subbass   16'";CHR$156
+  390 PRINT TAB(1,12);CHR$135;CHR$156;CHR$135;"W Principal  8'";CHR$156
+  400 PRINT TAB(21,11);CHR$135;CHR$156;CHR$135;"E Posaune   16'";CHR$156
+  410 PRINT TAB(21,12);CHR$135;CHR$156;CHR$135;"R Man to Ped   ";CHR$156
+  420 PRINT TAB(0,14);CHR$133;"f0";CHR$135;"Flutes ";CHR$133;"f1";CHR$135;"Chorus ";CHR$133;"f2";CHR$135;"Full ";CHR$133;"f9";CHR$135;"Off "
+  430 PRINT TAB(8,16);CHR$149
+  440 PRINT TAB(8,17);CHR$149
+  450 PRINT TAB(0,18);CHR$133;"Voices ";CHR$149
+  460 PRINT TAB(8,19);CHR$135;"  Sop     Alto    Ten     Ped"
+  470 PRINT TAB(0,23);CHR$133;"Score  ";CHR$135;"Mutopia Project, public domain"
+  480 CALL start%                      \ enter the player; returns only after ESCAPE
+  490 OSCLI("FX225,1")                 \ *FX225,1: function keys back to normal
+  500 VDU 23,1,1;0;0;0;                \ cursor on again
+  510 PRINT TAB(0,24);                 \ (trailing ; so nothing scrolls the screen)
+  520 END
+  530 :
+
+\ ---- PROCasm: the 6502 player ----
+\ Two passes (OPT 0, then OPT 2) so forward references to labels resolve.
+  540 DEF PROCasm
+  550 LOCAL pass%
+  560 FOR pass%=0 TO 2 STEP 2
+  570 P%=code%
+  580 [OPT pass%
+
+\ ===============================================================
+\  .start%  one-off set-up, then straight into the main loop
+\ ===============================================================
+  590 .start%
+  600 LDA #225
+  610 LDX #128
+  620 LDY #0
+  630 JSR &FFF4                        \ OSBYTE 225, X=128: f0 returns &80, f1 &81, ... (read by keys%)
+  640 LDA #&3E
+  650 STA &EE                          \ private copy of the Music 5000 page register
+  660 STA &FCFF                        \ select page &3E, the channel registers; left selected from now on
+  670 LDA #&40
+  680 STA &FE6E                        \ User VIA IER: &40 clears timer 1's interrupt enable; we poll instead
+  690 STA &FE6B                        \ User VIA ACR: &40 = timer 1 free-running
+  700 LDA #&86
+  710 STA &FE64                        \ timer 1 latch low = &86 ...
+  720 LDA #&13
+  730 STA &FE65                        \ ... high = &13: &1386 = 4998, and writing it starts the timer: a 5 ms tick
+  740 LDX #15
+
+\ All 16 channels: state = free, amplitude = 0 (and the register itself),
+\ stereo position = 13 (centre).
+  750 .init%
+  760 LDA #0
+  770 STA st%,X
+  780 STA ahi%,X
+  790 STA &FD60,X                      \ amplitude register to 0: silent
+  800 LDA #13
+  810 STA &FD70,X                      \ position 13 = centre
+  820 DEX
+  830 BPL init%
+  840 LDA #0
+  850 STA slotman%
+  860 STA dirty%
+  870 STA tremph%                      \ tremulant phase 0
+  880 LDA #2
+  890 STA slotped%                     \ (slotman% was set to 0 above: the manual starts in wave slot 0)
+  900 LDA #&FF
+  910 STA jobd%                        \ &FF = no wavetable rebuild in progress
+  920 LDA #defp%
+  930 JSR piston%                      \ set the start-up registration (Full) and mark both wavetables dirty
+  940 JSR rewind%                      \ point at the first note and show the Ready line
+
+\ ===============================================================
+\  .main%  the main loop: poll for ESCAPE and for the 5 ms timer;
+\  while waiting, do a slice of wavetable rebuilding (work%)
+\ ===============================================================
+  950 .main%
+  960 BIT &FF                          \ bit 7 of &FF is the OS's ESCAPE flag (copied to N)
+  970 BPL noesc%
+  980 JMP quit%
+  990 .noesc%
+ 1000 LDA #&40
+ 1010 BIT &FE6D                        \ User VIA IFR bit 6 = timer 1 timed out (Z clear if so)
+ 1020 BNE tick%
+ 1030 JSR work%                        \ not yet: spend the spare time on the wavetable rebuild job
+ 1040 JMP main%
+
+\ ===============================================================
+\  .tick%  one 5 ms tick. Everything the music needs happens here:
+\    1 clear the timer flag and read keys
+\    2 count down sounding notes; hand finished ones to their decay
+\    3 start any notes that are now due
+\    4 step every envelope, apply the tremulant, write the amplitudes,
+\      and draw the level meter
+\ ===============================================================
+ 1050 .tick%
+ 1060 LDA &FE64                        \ reading timer 1's counter low clears its flag
+ 1070 JSR keys%                        \ keyboard: stops, pistons, SPACE
+ 1080 LDX #15
+
+\ -- 2: for each channel that is sounding (st=1), decrement its 16-bit length.
+\    At zero it becomes a tail (st=2) starting at full level, decay counter reset.
+ 1090 .lens%
+ 1100 LDA st%,X
+ 1110 CMP #1                           \ only channels in state 1 (sounding)
+ 1120 BNE lnext%
+ 1130 LDA rlo%,X
+ 1140 BNE l1%
+ 1150 DEC rhi%,X                       \ 16-bit decrement: borrow into the high byte if the low is 0
+ 1160 .l1%
+ 1170 DEC rlo%,X
+ 1180 LDA rlo%,X
+ 1190 ORA rhi%,X
+ 1200 BNE lnext%
+ 1210 LDA #2
+ 1220 STA st%,X                        \ state 2 = decaying; amplitude jumps to the full level and falls from there
+ 1230 LDA full%,X
+ 1240 STA ahi%,X
+ 1250 LDA #0
+ 1260 STA alo%,X
+ 1270 LDA #&FF
+ 1280 STA k%,X
+ 1290 .lnext%
+ 1300 DEX
+ 1310 BPL lens%
+
+\ -- 3: notes due. wait% counts ticks to the next note record; at 0, noteon%
+\    starts it and loads the next delay (0 means another note at once: a chord).
+ 1320 .due%
+ 1330 LDA started%                     \ nothing happens until SPACE has been pressed ...
+ 1340 BEQ envs%
+ 1350 LDA ended%                       \ ... or after the end-of-score marker has been read
+ 1360 BNE envs%
+ 1370 LDA wait%
+ 1380 BNE dw%
+ 1390 JSR noteon%                      \ start a note, then look again (more notes may be due this tick)
+ 1400 JMP due%
+ 1410 .dw%
+ 1420 DEC wait%
+
+\ -- 4: advance the tremulant phase (0-44, 45 ticks = 225 ms, i.e. 4.4 Hz), then
+\    loop X = 15 down to 0 over the channels.
+ 1430 .envs%
+ 1440 INC tremph%
+ 1450 LDA tremph%
+ 1460 CMP #45
+ 1470 BNE tp%
+ 1480 LDA #0
+ 1490 STA tremph%
+ 1500 .tp%
+ 1510 LDX #15
+
+\ envch% steps this channel's envelope; the tremulant (manual channels 0-11 only,
+\ only when manmask bit 7 is set, and only when the level is 8 or more) adds a
+\ signed offset (+-3) from the table to the amplitude actually written.
+ 1520 .ev%
+ 1530 JSR envch%                       \ step the envelope: updates ahi%,X
+ 1540 LDA ahi%,X
+ 1550 CPX #12                          \ channels 12-15 are the pedal: no tremulant
+ 1560 BCS evput%
+ 1570 BIT manmask%                     \ bit 7 = tremulant drawn
+ 1580 BPL evput%
+ 1590 CMP #8
+ 1600 BCC evput%
+ 1610 LDY tremph%
+ 1620 CLC
+ 1630 ADC trem%,Y
+ 1640 .evput%
+ 1650 STA &FD60,X                      \ write the amplitude to the Music 5000
+
+\ Level meter. lev% turns the amplitude into a bar height 0-9; three screen rows
+\ (top, middle, bottom) each get the graphics character for that height.
+\ Each channel owns two cells in a row: a colour code, then the bar.
+ 1660 STX savex%
+ 1670 LDA ahi%,X
+ 1680 TAY
+ 1690 LDA lev%,Y                       \ amplitude -> height 0-9
+ 1700 STA tmp2%
+ 1710 TXA
+ 1720 ASL A                            \ Y = 2 x channel: two screen cells per channel
+ 1730 TAY
+ 1740 LDX tmp2%
+ 1750 LDA vtop%,X
+ 1760 STA prow0%,Y                     \ top row of this channel's bar
+ 1770 LDA vmid%,X
+ 1780 STA prow1%,Y
+ 1790 LDA vbot%,X
+ 1800 STA prow2%,Y
+ 1810 LDX savex%
+ 1820 LDA st%,X                        \ now the colour code in the cell to the left of the bar:
+ 1830 CMP #2                           \ state 2 (decaying) = red (145); otherwise magenta (149)
+ 1840 LDA #149
+ 1850 BCC cm%
+ 1860 LDA #145
+ 1870 .cm%
+ 1880 STA prow0%-1,Y
+ 1890 STA prow1%-1,Y
+ 1900 STA prow2%-1,Y
+ 1910 DEX
+ 1920 BPL ev%
+ 1930 LDA ended%
+ 1940 BEQ more%
+ 1950 LDX #15
+
+\ After the last note: when every channel is free (all tails gone), rewind the
+\ score and show the "Fine" line (status text offset 76). SPACE plays again.
+ 1960 .chk%
+ 1970 LDA st%,X
+ 1980 BNE more%                        \ any channel still busy? carry on
+ 1990 DEX
+ 2000 BPL chk%
+ 2010 JSR rewind%                      \ all quiet: back to the start of the score (started=0, ended=0)
+ 2020 LDX #76                          \ status text 3 = "Fine ... SPACE to play again"
+ 2030 JSR status%
+ 2040 .more%
+ 2050 JMP main%
+
+\ ESCAPE: acknowledge it (OSBYTE &7E), silence all 16 channels, return to BASIC.
+ 2060 .quit%
+ 2070 LDA #&7E
+ 2080 JSR &FFF4                        \ OSBYTE &7E: acknowledge ESCAPE
+ 2090 LDX #15
+ 2100 .qz%
+ 2110 LDA #0
+ 2120 STA &FD60,X
+ 2130 DEX
+ 2140 BPL qz%
+ 2150 RTS
+
+\ ===============================================================
+\  .rewind%  go back to the first note. Falls through into status% with X=0,
+\  so the screen goes back to the Ready line.
+\  .status%  copy a 38-byte status line (offset in X: 0 Ready, 38 Playing,
+\            76 Fine) from the data file to the screen
+\ ===============================================================
+ 2160 .rewind%
+ 2170 LDA #score% MOD 256
+ 2180 STA ptr%                         \ ptr -> score% (the first 4-byte record)
+ 2190 LDA #score% DIV 256
+ 2200 STA ptr%+1
+ 2210 LDY #0
+ 2220 LDA (ptr%),Y
+ 2230 STA wait%                        \ first record's delay, in ticks
+ 2240 LDA #0
+ 2250 STA ended%                       \ (ended and started both cleared)
+ 2260 STA started%
+ 2270 LDX #0
+ 2280 .status%
+ 2290 LDY #0
+ 2300 .stl%
+ 2310 LDA strs%,X
+ 2320 STA srow%,Y
+ 2330 INX
+ 2340 INY
+ 2350 CPY #38
+ 2360 BNE stl%
+ 2370 RTS
+
+\ ===============================================================
+\  .keys%  read one key per tick and act on it
+\    SPACE            start the piece (once)
+\    f0 f1 f2 f9      pistons
+\    1-8              toggle manual stops 1-7 and the tremulant (8)
+\    Q W E R          toggle pedal stops and the coupler
+\ ===============================================================
+ 2380 .keys%
+ 2390 LDA #&81
+ 2400 LDX #0
+ 2410 LDY #0
+ 2420 JSR &FFF4                        \ OSBYTE &81, X=Y=0: is a key down right now? Y=0 and X=code if so
+ 2430 CPY #0                           \ Y non-zero: no key
+ 2440 BNE kret%
+ 2450 TXA
+ 2460 CMP #32                          \ SPACE?
+ 2470 BNE k1%
+ 2480 LDA started%
+ 2490 BNE kret%
+ 2500 LDA #1
+ 2510 STA started%                     \ started = 1: the main loop will begin starting notes
+ 2520 LDX #38                          \ show the Playing status line
+ 2530 JMP status%
+
+\ Function keys (thanks to *FX225,128 they arrive as &80 up): &80-&82 = f0-f2 select
+\ pistons 0-2; &89 = f9 selects piston 3 (Off).
+ 2540 .k1%
+ 2550 CMP #&80
+ 2560 BCC k2%
+ 2570 CMP #&83
+ 2580 BCC kpist%
+ 2590 CMP #&89                         \ f9 is code &89
+ 2600 BNE kret%
+ 2610 LDA #3
+ 2620 JMP piston%
+ 2630 .kpist%
+ 2640 AND #&7F
+ 2650 JMP piston%
+
+\ Digits 1-8 (&31-&38): toggle that stop in manmask (EOR with its bit) and ask for
+\ the manual wavetable to be rebuilt (dirty bit 0). If the coupler is on, the
+\ pedal table contains the manual stops too, so ask for a pedal rebuild as well.
+ 2660 .k2%
+ 2670 CMP #&31
+ 2680 BCC kret%
+ 2690 CMP #&39
+ 2700 BCS k3%
+ 2710 SEC
+ 2720 SBC #&31
+ 2730 TAY
+ 2740 LDA bits%,Y
+ 2750 EOR manmask%                     \ toggle the stop
+ 2760 STA manmask%
+ 2770 LDA dirty%
+ 2780 ORA #1                           \ dirty bit 0: rebuild the manual table
+ 2790 STA dirty%
+ 2800 LDA pedmask%
+ 2810 AND #8                           \ coupler on?
+ 2820 BEQ ks%
+ 2830 LDA dirty%
+ 2840 ORA #2
+ 2850 STA dirty%
+ 2860 .ks%
+ 2870 JMP showstops%
+
+\ Letters: force upper case (AND &DF) and look for Q W E R in pkeys%; each toggles a
+\ bit in pedmask (bit 0 Subbass, 1 Principal 8', 2 Posaune, 3 coupler).
+ 2880 .k3%
+ 2890 AND #&DF
+ 2900 LDY #3
+ 2910 .kq%
+ 2920 CMP pkeys%,Y
+ 2930 BEQ kp%
+ 2940 DEY
+ 2950 BPL kq%
+ 2960 .kret%
+ 2970 RTS
+ 2980 .kp%
+ 2990 LDA bits%,Y
+ 3000 EOR pedmask%
+ 3010 STA pedmask%
+ 3020 LDA dirty%
+ 3030 ORA #2
+ 3040 STA dirty%
+ 3050 JMP showstops%
+
+\ ---------------------------------------------------------------
+\  .piston%  A = piston number. Replace both stop masks wholesale from the
+\  tables, ask for both wavetables to be rebuilt, then redraw the knobs.
+\ ---------------------------------------------------------------
+ 3060 .piston%
+ 3070 TAY
+ 3080 LDA pman%,Y
+ 3090 STA manmask%
+ 3100 LDA pped%,Y
+ 3110 STA pedmask%
+ 3120 LDA dirty%
+ 3130 ORA #3                           \ dirty bits 0 and 1: rebuild both
+ 3140 STA dirty%
+
+\ ---------------------------------------------------------------
+\  .showstops%  redraw all 12 drawknobs. X = 11 down to 0: knobs 0-7 are the
+\  manual stops and tremulant, 8-11 the pedal stops Q W E R. The screen address
+\  of each knob's control cell comes from sal%/sah%. A drawn stop gets 133,157
+\  (magenta block); a retired stop gets 135,156 (white on black).
+\ ---------------------------------------------------------------
+ 3150 .showstops%
+ 3160 LDX #11
+ 3170 .ss%
+ 3180 LDA sal%,X
+ 3190 STA sp%
+ 3200 LDA sah%,X
+ 3210 STA sp%+1
+ 3220 TXA
+ 3230 AND #7
+ 3240 TAY
+ 3250 LDA bits%,Y
+ 3260 STA tmp%
+ 3270 LDA manmask%
+ 3280 CPX #8                           \ knobs 8-11 use pedmask, 0-7 use manmask
+ 3290 BCC ss1%
+ 3300 LDA pedmask%
+ 3310 .ss1%
+ 3320 AND tmp%
+ 3330 BEQ ssoff%
+ 3340 LDY #0
+ 3350 LDA #133
+ 3360 STA (sp%),Y
+ 3370 INY
+ 3380 LDA #157
+ 3390 STA (sp%),Y
+ 3400 JMP ssn%
+ 3410 .ssoff%
+ 3420 LDY #0
+ 3430 LDA #135
+ 3440 STA (sp%),Y
+ 3450 INY
+ 3460 LDA #156
+ 3470 STA (sp%),Y
+ 3480 .ssn%
+ 3490 DEX
+ 3500 BPL ss%
+ 3510 RTS
+
+\ ===============================================================
+\  .envch%  advance ONE channel's envelope by one tick (X = channel).
+\  Levels are log units, so every step is an add or a subtract - no multiplying.
+\
+\  Sounding (st=1): the ATTACK. A note starts 36 units below full. k counts
+\    -1,0,1..6: it skips the first tick, then adds stp% (6 manual, 3 pedal) each
+\    tick, never past full%. 36/6 = 6 ticks = 30 ms; 36/3 = 12 ticks = 60 ms.
+\  Decaying (st=2): the TAIL. For the first 8 ticks the level falls 3.375 a tick
+\    (27 units, about 10 dB in 40 ms); then 0.168 a tick (about 13 dB a second).
+\    The channel is freed when the level reaches 0.
+\ ===============================================================
+ 3520 .envch%
+ 3530 LDA st%,X
+ 3540 BEQ er%                          \ free channel: nothing to do
+ 3550 CMP #1
+ 3560 BNE evtail%
+ 3570 LDA k%,X
+ 3580 CMP #6
+ 3590 BEQ onup%
+ 3600 INC k%,X
+ 3610 BEQ er%
+ 3620 .onup%
+ 3630 LDA ahi%,X
+ 3640 CLC
+ 3650 ADC stp%,X                       \ add the attack step ...
+ 3660 CMP full%,X                      \ ... but not above the full level
+ 3670 BCC e1%
+ 3680 LDA full%,X
+ 3690 .e1%
+ 3700 STA ahi%,X
+ 3710 .er%
+ 3720 RTS
+
+\ tail: a 16-bit subtract on alo/ahi (8.8 fixed point)
+ 3730 .evtail%
+ 3740 LDA k%,X
+ 3750 CMP #9
+ 3760 BEQ slow%
+ 3770 INC k%,X
+ 3780 BEQ er%
+ 3790 LDA k%,X
+ 3800 CMP #9
+ 3810 BEQ slow%
+ 3820 LDA alo%,X
+ 3830 SEC
+ 3840 SBC #&60                         \ &60/256 = 0.375 ...
+ 3850 STA alo%,X
+ 3860 LDA ahi%,X
+ 3870 SBC #3                           \ ... plus 3 = 3.375 per tick while k < 9 (fast phase)
+ 3880 JMP tchk%
+
+\ slow phase: 43/256 = 0.168 per tick
+ 3890 .slow%
+ 3900 LDA alo%,X
+ 3910 SEC
+ 3920 SBC #&2B                         \ &2B = 43
+ 3930 STA alo%,X
+ 3940 LDA ahi%,X
+ 3950 SBC #0
+
+\ borrow (went below 0) or exactly 0: the tail has finished, free the channel
+ 3960 .tchk%
+ 3970 BCC tfree%
+ 3980 BEQ tfree%
+ 3990 STA ahi%,X
+ 4000 RTS
+ 4010 .tfree%
+ 4020 LDA #0
+ 4030 STA st%,X                        \ free
+ 4040 STA ahi%,X
+ 4050 RTS
+
+\ ===============================================================
+\  .noteon%  start the note at (ptr). Record layout, 4 bytes:
+\    0  delay in ticks since the previous note started
+\    1  key: MIDI note, +128 for pedal; &FF = end of score
+\    2  length in ticks, low byte
+\    3  length high (bits 0-5), part in bits 6-7 (0 S, 1 A, 2 T, 3 P)
+\ ===============================================================
+ 4060 .noteon%
+ 4070 LDY #1
+ 4080 LDA (ptr%),Y
+ 4090 CMP #&FF                         \ end-of-score marker?
+ 4100 BNE non1%
+ 4110 STA ended%                       \ yes: ended = &FF
+ 4120 RTS
+
+\ Part (bits 6-7 of byte 3) x 4 = first of that part's four channels: base%.
+\ Search base%..base%+3 for a free channel; if none, steal the quietest tail.
+ 4130 .non1%
+ 4140 STA key%
+ 4150 LDY #3
+ 4160 LDA (ptr%),Y
+ 4170 AND #&C0                         \ isolate the part number in bits 6-7 ...
+ 4180 LSR A
+ 4190 LSR A
+ 4200 LSR A
+ 4210 LSR A
+ 4220 STA base%                        \ ... shifted down by 4 = 0, 4, 8 or 12
+ 4230 CLC
+ 4240 ADC #4
+ 4250 STA lim%
+ 4260 LDX base%
+
+\ first free channel in the part
+ 4270 .ff%
+ 4280 LDA st%,X
+ 4290 BEQ got%
+ 4300 INX
+ 4310 CPX lim%
+ 4320 BNE ff%
+ 4330 LDA #255
+ 4340 STA best%
+ 4350 LDA base%
+ 4360 STA bestch%
+ 4370 LDX base%
+
+\ none free: the decaying channel with the lowest level (best%) is reused
+ 4380 .qt%
+ 4390 LDA st%,X
+ 4400 CMP #2                           \ only tails (st=2) may be stolen
+ 4410 BNE qn%
+ 4420 LDA ahi%,X
+ 4430 CMP best%
+ 4440 BCS qn%
+ 4450 STA best%
+ 4460 STX bestch%
+ 4470 .qn%
+ 4480 INX
+ 4490 CPX lim%
+ 4500 BNE qt%
+ 4510 LDX bestch%
+
+\ Channel chosen (X). Write its frequency from the three tables (24-bit step).
+ 4520 .got%
+ 4530 LDY key%
+ 4540 LDA flo%,Y
+ 4550 STA &FD00,X                      \ frequency low
+ 4560 LDA fmid%,Y
+ 4570 STA &FD10,X                      \ frequency middle
+ 4580 LDA fhi%,Y
+ 4590 STA &FD20,X                      \ frequency high
+ 4600 LDA key%
+ 4610 BMI ped%                         \ key bit 7 set = pedal note
+ 4620 LDA slotman%
+ 4630 ASL A
+ 4640 ASL A
+ 4650 ASL A
+ 4660 ASL A
+ 4670 STA &FD50,X                      \ manual: wave number = current manual slot in the top nibble
+ 4680 LDA key%
+ 4690 AND #1                           \ stereo: odd and even keys alternate sides (12 and 14: 4/6 and 2/6 left)
+ 4700 ASL A
+ 4710 ADC #12
+ 4720 STA &FD70,X                      \ 
+ 4730 LDA #fullm%                      \ manual notes rise to 120 ...
+ 4740 STA full%,X
+ 4750 LDA #6                           \ ... in steps of 6 (a 30 ms attack)
+ 4760 STA stp%,X
+ 4770 JMP common%
+
+\ pedal: current pedal slot (2 or 3), centre position, full = 122, step 3 (60 ms attack)
+ 4780 .ped%
+ 4790 LDA slotped%
+ 4800 ASL A
+ 4810 ASL A
+ 4820 ASL A
+ 4830 ASL A
+ 4840 STA &FD50,X
+ 4850 LDA #13                          \ stereo centre
+ 4860 STA &FD70,X
+ 4870 LDA #fullp%
+ 4880 STA full%,X
+ 4890 LDA #3
+ 4900 STA stp%,X
+
+\ Common to both: start 36 units below full (the attack climbs from there); clear the
+\ fraction; k = -1; copy the length (14 bits) into rlo/rhi; mark the channel
+\ sounding; advance to the next record and load ITS delay into wait%.
+ 4910 .common%
+ 4920 LDA full%,X
+ 4930 SEC
+ 4940 SBC #36                          \ start 36 below full
+ 4950 STA ahi%,X
+ 4960 LDA #0
+ 4970 STA alo%,X
+ 4980 LDA #&FF
+ 4990 STA k%,X
+ 5000 LDY #2
+ 5010 LDA (ptr%),Y
+ 5020 STA rlo%,X
+ 5030 INY
+ 5040 LDA (ptr%),Y
+ 5050 AND #&3F                         \ length high byte: drop the part bits
+ 5060 STA rhi%,X
+ 5070 LDA #1
+ 5080 STA st%,X                        \ state 1 = sounding
+ 5090 CLC
+ 5100 LDA ptr%
+ 5110 ADC #4
+ 5120 STA ptr%
+ 5130 BCC na%
+ 5140 INC ptr%+1
+ 5150 .na%
+ 5160 LDY #0
+ 5170 LDA (ptr%),Y
+ 5180 STA wait%                        \ delay to the next note
+ 5190 RTS
+
+\ ===============================================================
+\  .work%  WAVETABLE REBUILD, one slice per call, from the main loop's idle time.
+\  Whenever dirty% says a division's stops changed, rebuild its wavetable:
+\    jobd%   &FF idle / 0 manual job / 1 pedal job
+\    jphase% 0 clear, 1 add (once per source stop), 2 convert, 3 upload, 4 switch
+\  The job is only ever started here, so key presses just set bits in dirty%.
+\  Because the timer is polled, never interrupt-driven, no slice is ever cut in
+\  half by a tick: a slice can only delay the next tick (the longest, the
+\  conversion, by about 5 ms).
+\ ===============================================================
+ 5200 .work%
+ 5210 LDA jobd%
+ 5220 BPL wgo%                         \ job in progress (jobd 0 or 1)? run its next slice
+ 5230 LDA dirty%
+ 5240 BEQ wret%
+ 5250 LSR A                            \ idle: dirty bit 0 (manual) takes priority, then bit 1 (pedal)
+ 5260 BCC wped%
+ 5270 LDA dirty%
+ 5280 AND #&FE
+ 5290 STA dirty%
+ 5300 LDA #0
+ 5310 JMP wstart%
+ 5320 .wped%
+ 5330 LDA dirty%
+ 5340 AND #&FD
+ 5350 STA dirty%
+ 5360 LDA #1
+
+\ Start a job: clear phase/counters, then build the list of source tables (their
+\ addresses via tl%/th%) for the stops now drawn:
+\   manual job: tables 0-6 selected by manmask bits 0-6
+\   pedal job:  tables 14-16 by pedmask bits 0-2; and, if the coupler is on
+\               (pedmask bit 3), tables 7-13: the manual stops laid out against
+\               the pedal's 16' base so they sound at their own pitch
+ 5370 .wstart%
+ 5380 STA jobd%
+ 5390 LDA #0
+ 5400 STA jphase%
+ 5410 STA jk%
+ 5420 STA nsrc%
+ 5430 LDA jobd%
+ 5440 BNE sped%
+ 5450 LDA manmask%
+ 5460 AND #&7F
+ 5470 STA tmp%
+ 5480 LDA #7
+ 5490 STA tmp2%
+ 5500 LDY #0
+ 5510 JMP addset%
+ 5520 .sped%
+ 5530 LDA pedmask%
+ 5540 AND #7
+ 5550 STA tmp%
+ 5560 LDA #3
+ 5570 STA tmp2%
+ 5580 LDY #14
+ 5590 JSR addset%
+ 5600 LDA pedmask%
+ 5610 AND #8
+ 5620 BEQ wret%
+ 5630 LDA manmask%
+ 5640 AND #&7F
+ 5650 STA tmp%
+ 5660 LDA #7
+ 5670 STA tmp2%
+ 5680 LDY #7
+
+\ add to the source list every table whose mask bit is set (LSR tmp% -> carry);
+\ Y = first table number, tmp2% = how many tables to look at. This label is also
+\ the second half of the pedal job's set-up above (it falls into it).
+ 5690 .addset%
+ 5700 LSR tmp%
+ 5710 BCC as2%
+ 5720 LDX nsrc%
+ 5730 LDA tl%,Y
+ 5740 STA srclo%,X
+ 5750 LDA th%,Y
+ 5760 STA srchi%,X
+ 5770 INC nsrc%
+ 5780 .as2%
+ 5790 INY
+ 5800 DEC tmp2%
+ 5810 BNE addset%
+ 5820 .wret%
+ 5830 RTS
+
+\ Dispatch on jphase%.
+ 5840 .wgo%
+ 5850 LDA jphase%
+ 5860 BNE w1%
+ 5870 JMP wclear%
+ 5880 .w1%
+ 5890 CMP #1
+ 5900 BNE w2%
+ 5910 JMP wadd%
+ 5920 .w2%
+ 5930 CMP #2
+ 5940 BNE w3%
+ 5950 JMP wconv%
+ 5960 .w3%
+ 5970 CMP #3
+ 5980 BNE w4%
+ 5990 JMP wup%
+ 6000 .w4%
+ 6010 JMP wswitch%
+
+\ phase 0: zero both 128-entry 16-bit accumulators
+ 6020 .wclear%
+ 6030 LDY #127
+ 6040 LDA #0
+ 6050 .wc%
+ 6060 STA acclo%,Y
+ 6070 STA acchi%,Y
+ 6080 DEY
+ 6090 BPL wc%
+ 6100 INC jphase%
+ 6110 RTS
+
+\ phase 1: add ONE source table per slice (jk% counts which). The LDA &FFFF,Y at
+\ wld% is self-modifying: its address is patched with the table's address.
+\ Samples are signed bytes, so negative ones are added with &FF as the high byte.
+ 6120 .wadd%
+ 6130 LDX jk%
+ 6140 CPX nsrc%
+ 6150 BCC wa0%
+ 6160 INC jphase%
+ 6170 RTS
+ 6180 .wa0%
+ 6190 LDA srclo%,X
+ 6200 STA wld%+1                       \ patch the operand of the LDA below: low byte
+ 6210 LDA srchi%,X
+ 6220 STA wld%+2                       \ high byte
+ 6230 LDY #127
+ 6240 .wa%
+ 6250 .wld%
+ 6260 LDA &FFFF,Y
+ 6270 BPL wpos%
+ 6280 CLC
+ 6290 ADC acclo%,Y
+ 6300 STA acclo%,Y
+ 6310 LDA acchi%,Y
+ 6320 ADC #&FF
+ 6330 STA acchi%,Y
+ 6340 JMP wn%
+ 6350 .wpos%
+ 6360 CLC
+ 6370 ADC acclo%,Y
+ 6380 STA acclo%,Y
+ 6390 LDA acchi%,Y
+ 6400 ADC #0
+ 6410 STA acchi%,Y
+ 6420 .wn%
+ 6430 DEY
+ 6440 BPL wa%
+ 6450 INC jk%
+ 6460 RTS
+
+\ phase 2: convert 128 samples from linear to Music 5000 log format.
+\ Take the 16-bit sum's sign and magnitude (clamped to 511), look the magnitude
+\ up in the 512-entry log table, and add the sign bit (bit 7 set = positive, as the
+\ board wants). Takes nearly 5 ms - the longest slice.
+ 6470 .wconv%
+ 6480 LDY #127
+ 6490 .wv%
+ 6500 LDA acchi%,Y
+ 6510 BPL wvp%
+ 6520 LDA #0
+ 6530 SEC
+ 6540 SBC acclo%,Y
+ 6550 STA tmp%
+ 6560 LDA #0
+ 6570 SBC acchi%,Y
+ 6580 STA tmp2%
+ 6590 LDA #0
+ 6600 STA sgn%
+ 6610 JMP wvm%
+ 6620 .wvp%
+ 6630 LDA acclo%,Y
+ 6640 STA tmp%
+ 6650 LDA acchi%,Y
+ 6660 STA tmp2%
+ 6670 LDA #&80
+ 6680 STA sgn%
+ 6690 .wvm%
+ 6700 LDA tmp2%
+ 6710 CMP #2                           \ magnitude 512 or more? clamp to 511
+ 6720 BCC wvok%
+ 6730 LDA #&FF
+ 6740 STA tmp%
+ 6750 LDA #1
+ 6760 STA tmp2%
+ 6770 .wvok%
+ 6780 CLC
+ 6790 LDA tmp%
+ 6800 ADC #logtab% MOD 256
+ 6810 STA tptr%
+ 6820 LDA tmp2%
+ 6830 ADC #logtab% DIV 256
+ 6840 STA tptr%+1
+ 6850 LDX #0
+ 6860 LDA (tptr%,X)                    \ log code for this magnitude (X=0)
+ 6870 ORA sgn%
+ 6880 STA outb%,Y
+ 6890 DEY
+ 6900 BPL wv%
+ 6910 INC jphase%
+ 6920 RTS
+
+\ phase 3: write the 128 bytes into the division's SPARE slot. Slots come in pairs
+\ (0/1 manual, 2/3 pedal); the spare is the live one EOR 1. Slot pairs live in wave
+\ RAM pages &30 / &32, 128 bytes each at &FD00 or &FD80. The page register is
+\ switched for the copy and put back to &3E straight afterwards.
+ 6930 .wup%
+ 6940 LDA jobd%
+ 6950 BEQ wum%
+ 6960 LDA slotped%
+ 6970 JMP wu1%
+ 6980 .wum%
+ 6990 LDA slotman%
+ 7000 .wu1%
+ 7010 EOR #1                           \ the other slot of the pair
+ 7020 STA newslot%
+ 7030 LSR A
+ 7040 ASL A
+ 7050 ORA #&30
+ 7060 STA &EE
+ 7070 STA &FCFF                        \ select wave RAM page &30 (manual) or &32 (pedal)
+ 7080 LDA newslot%
+ 7090 AND #1
+ 7100 BEQ wu0%
+ 7110 LDA #&80
+ 7120 .wu0%
+ 7130 STA tptr%
+ 7140 LDA #&FD
+ 7150 STA tptr%+1
+ 7160 LDY #127
+ 7170 .wul%
+ 7180 LDA outb%,Y
+ 7190 STA (tptr%),Y                    \ copy outb% into the spare slot
+ 7200 DEY
+ 7210 BPL wul%
+ 7220 LDA #&3E                         \ 
+ 7230 STA &EE
+ 7240 STA &FCFF
+ 7250 INC jphase%
+ 7260 RTS
+
+\ phase 4: make the new slot live. Point the division's channels (12-15 for pedal,
+\ 0-11 for manual) at it by rewriting each wave-number register, and record it in
+\ slotman%/slotped% so that NEW notes use it too. Notes already sounding pick up
+\ the new table at once (testing in beebium showed no clicks); the old slot
+\ becomes the spare for the next rebuild.
+\ Then the job is finished (jobd% = &FF).
+ 7270 .wswitch%
+ 7280 LDA newslot%
+ 7290 LDY jobd%
+ 7300 BEQ wsm%
+ 7310 STA slotped%
+ 7320 ASL A
+ 7330 ASL A
+ 7340 ASL A
+ 7350 ASL A
+ 7360 LDX #12
+ 7370 .wsp%
+ 7380 STA &FD50,X
+ 7390 INX
+ 7400 CPX #16
+ 7410 BNE wsp%
+ 7420 JMP wsd%
+ 7430 .wsm%
+ 7440 STA slotman%
+ 7450 ASL A
+ 7460 ASL A
+ 7470 ASL A
+ 7480 ASL A
+ 7490 LDX #0
+ 7500 .wsl%
+ 7510 STA &FD50,X
+ 7520 INX
+ 7530 CPX #12
+ 7540 BNE wsl%
+ 7550 .wsd%
+ 7560 LDA #&FF
+ 7570 STA jobd%
+ 7580 RTS
+ 7590 ]
+ 7600 NEXT
+ 7610 ENDPROC

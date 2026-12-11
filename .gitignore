@@ -1,0 +1,26 @@
+# Private/local-only: handover notes, the downloaded Mutopia score, old zips, audio
+local/
+
+# The score is not published. Download it from Mutopia (see README) and keep it here.
+score/*.ly
+score/*.midi
+score/*.mid
+score/*.pdf
+
+# Build outputs (rebuilt by the generators; the finished discs live in discs/)
+v1/bwv601_m5000.ssd
+v1/BWV601.bas
+v1/bwv601_score.bin
+v2/BWV601v2.ssd
+v2/BWV601v2.bas.txt
+portrait.bin
+portrait_preview.png
+
+# Audio renders and recordings are for local use
+*.wav
+*.mp3
+audio/
+
+__pycache__/
+*.pyc
+.DS_Store
